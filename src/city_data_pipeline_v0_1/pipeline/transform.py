@@ -14,7 +14,13 @@ raw_dir = Path("./data/raw")
 #تبحث عن ملفات جيسون داخل المجلدات والمجلدات الفرعيه 
 #ترجع كائن Iterator من نوع جيراتور 
 #حولناه ليست عشان نقدر نطبع اكثر من مره 
-files =list(raw_dir.rglob("*.json"))
+files =[f for f in raw_dir.rglob("*.json") if "old" not in f.relative_to(raw_dir).parts]
+
+# Keep only the latest file for each city (sorted by date folder, then time in filename)
+latest_files = {}
+for f in sorted(files, key=lambda p: (p.parent.name, p.stem.rsplit("_", 1)[1])):
+    latest_files[f.stem.rsplit("_", 1)[0]] = f
+files = list(latest_files.values())
 
 # Check if JSON files exist
 if not files:
@@ -165,11 +171,7 @@ numeric_columns = [
     "cloud_cover",
     "wind_direction_degree",
     "visibility_km",
-    "uv_index",
-    "shortwave_radiation",
-    "diffuse_radiation",
-    "direct_normal_irradiance",
-    "global_tilted_irradiance"
+    "uv_index"
 ]
 
 for col in numeric_columns:
@@ -178,6 +180,9 @@ for col in numeric_columns:
     )
 
 numeric_check = final_df[numeric_columns].notna().all(axis=1)
+
+# Unit conversion: wind speed from km/h to m/s
+final_df["wind_speed_ms"] = (final_df["wind_speed_kph"] / 3.6).round(2)
 
 ### 3. Range Validation
 # Validate numeric ranges for weather and geographic data
@@ -202,11 +207,7 @@ non_negative_columns = [
     "co",
     "no2",
     "o3",
-    "so2",
-    "shortwave_radiation",
-    "diffuse_radiation",
-    "direct_normal_irradiance",
-    "global_tilted_irradiance"
+    "so2"
 ]
 non_negative_check = pd.Series(True, index=final_df.index)
 for col in non_negative_columns : 
@@ -293,6 +294,13 @@ valid_rows.to_parquet(
 )
 
 print(f"cleaned data saved to {cleaned_dir / 'weather_cleaned.parquet'}")
+
+rejected_rows.to_parquet(
+    cleaned_dir / "weather_rejected.parquet",
+    index=False
+)
+
+print(f"rejected data saved to {cleaned_dir / 'weather_rejected.parquet'}")
 
 
 
