@@ -1,27 +1,48 @@
-import pandas as pd 
-import json 
-from pathlib import Path 
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from city_data_pipeline_v0_1.pipeline.cities import (
+    CITIES_BY_KEY,
+    MAX_LOCATION_DISTANCE_KM,
+)
+
+RAW_DIR = Path("./data/raw")
+
+# Folders inside data/raw that hold archived files we do not want to re-process.
+IGNORED_RAW_FOLDERS = {"old"}
 
 
 def read_data():
-    raw_dir = Path("./data/raw")
-    #her use rglob to search for json files and subfolders
-    files =list(raw_dir.rglob("*.json"))
+    # rglob searches the date sub-folders for JSON files
+    files = [
+        file
+        for file in RAW_DIR.rglob("*.json")
+        if not IGNORED_RAW_FOLDERS.intersection(file.relative_to(RAW_DIR).parts)
+    ]
     # Check if JSON files exist
     if not files:
         raise FileNotFoundError("No JSON files found in raw directory")
-    return files
+    return sorted(files)
 
 
-
+def source_file_name(file):
+    """Path of a raw file relative to data/raw, e.g. '2026-12-03/riyadh_12-59-41.json'."""
+    return file.relative_to(RAW_DIR).as_posix()
 
 
 def normalize_data(files):
-    data_frames=[]
+    data_frames = []
     for file in files:
-        with open(file, "r") as f :
+        with open(file, "r", encoding="utf-8") as f:
             data = json.load(f)
         df = pd.json_normalize(data, sep="_")
+        # Keep a link back to the raw file (lineage to the raw layer)
+        df["source_file"] = source_file_name(file)
+        # File names start with the city key we requested, e.g. "hail_20-32-52"
+        df["city_key"] = file.stem.split("_")[0]
         data_frames.append(df)
     final_df = pd.concat(
         data_frames,
@@ -112,12 +133,86 @@ def clean_data(final_df):
         "current_gti": "global_tilted_irradiance"
     }
     final_df = final_df.rename(columns=column_mapping)
+
+    # Use our own stable city name; the API's name changes ("Hael", "Jizan"...)
+    final_df["api_city_name"] = final_df["city"]
+    final_df["city"] = final_df["city_key"].map(
+        lambda key: CITIES_BY_KEY.get(key, {}).get("name")
+    )
+
     # Convert string columns to datetime
     final_df["localtime"] = pd.to_datetime(final_df["localtime"], errors="coerce")
     final_df["observed_at"] = pd.to_datetime(final_df["observed_at"], errors="coerce")
     return final_df
 
 
+# Imperial columns are dropped: the pipeline keeps metric units only.
+IMPERIAL_COLUMNS = [
+    "temperature_f",
+    "feels_like_f",
+    "wind_chill_f",
+    "heat_index_f",
+    "dew_point_f",
+    "wet_bulb_f",
+    "wind_speed_mph",
+    "wind_gust_mph",
+    "pressure_in",
+    "precipitation_in",
+    "visibility_miles",
+]
+
+
+def to_utc(local_times, timezones):
+    """Convert naive local times to UTC using each row's IANA timezone."""
+    result = pd.Series(pd.NaT, index=local_times.index, dtype="datetime64[us, UTC]")
+    for tz, idx in timezones.groupby(timezones).groups.items():
+        result.loc[idx] = (
+            local_times.loc[idx]
+            .dt.tz_localize(tz, ambiguous="NaT", nonexistent="NaT")
+            .dt.tz_convert("UTC")
+        )
+    return result
+
+
+def convert_units(final_df):
+    # Wind: km/h -> m/s (1 m/s = 3.6 km/h)
+    for kph_col, ms_col in [
+        ("wind_speed_kph", "wind_speed_ms"),
+        ("wind_gust_kph", "wind_gust_ms"),
+    ]:
+        if kph_col in final_df.columns:
+            final_df[ms_col] = (
+                pd.to_numeric(final_df[kph_col], errors="coerce") / 3.6
+            ).round(2)
+
+    # Pressure: millibar -> kilopascal (1 kPa = 10 mb)
+    if "pressure_mb" in final_df.columns:
+        final_df["pressure_kpa"] = (
+            pd.to_numeric(final_df["pressure_mb"], errors="coerce") / 10
+        ).round(2)
+
+    # Time: API gives local time without a timezone -> store as UTC
+    final_df["observed_at_utc"] = to_utc(final_df["observed_at"], final_df["timezone"])
+
+    return final_df.drop(columns=IMPERIAL_COLUMNS, errors="ignore")
+
+
+
+
+def distance_from_requested_city_km(final_df):
+    """Great-circle (haversine) distance between the returned and requested city."""
+    expected = final_df["city_key"].map(CITIES_BY_KEY)
+    exp_lat = expected.map(lambda c: c["lat"] if isinstance(c, dict) else np.nan)
+    exp_lon = expected.map(lambda c: c["lon"] if isinstance(c, dict) else np.nan)
+
+    lat1 = np.radians(pd.to_numeric(final_df["latitude"], errors="coerce"))
+    lon1 = np.radians(pd.to_numeric(final_df["longitude"], errors="coerce"))
+    lat2, lon2 = np.radians(exp_lat.astype(float)), np.radians(exp_lon.astype(float))
+    a = (
+        np.sin((lat2 - lat1) / 2) ** 2
+        + np.cos(lat1) * np.cos(lat2) * np.sin((lon2 - lon1) / 2) ** 2
+    )
+    return 6371 * 2 * np.arcsin(np.sqrt(a))
 
 
 def validate_data(final_df):
@@ -128,6 +223,8 @@ def validate_data(final_df):
 
     required_columns = [
         "city",
+        "country",
+        "timezone",
         "observed_at",
         "localtime",
         "temperature_c",
@@ -144,10 +241,6 @@ def validate_data(final_df):
         "wind_direction_degree",
         "visibility_km",
         "uv_index",
-        "shortwave_radiation",
-        "diffuse_radiation",
-        "direct_normal_irradiance",
-        "global_tilted_irradiance",
         "is_day",
         "will_rain",
         "will_snow"
@@ -174,6 +267,15 @@ def validate_data(final_df):
         final_df["city"].str.strip().ne("")
     )
 
+    # The API sometimes resolves a name to the wrong place
+    # (e.g. "Hail" -> Hailar, China), so only Saudi locations are accepted.
+    country_check = final_df["country"].eq("Saudi Arabia")
+
+    # The returned location must be close to the city we asked for
+    distance_check = (
+        distance_from_requested_city_km(final_df) <= MAX_LOCATION_DISTANCE_KM
+    )
+
     # ==================================
     # 2. Numeric Validation
     # ==================================
@@ -193,17 +295,18 @@ def validate_data(final_df):
         "wind_direction_degree",
         "visibility_km",
         "uv_index",
-        "shortwave_radiation",
-        "diffuse_radiation",
-        "direct_normal_irradiance",
-        "global_tilted_irradiance",
         "is_day",
         "will_rain",
         "will_snow"
     ]
 
-    # Optional Air Quality columns
+    # Optional columns: the API does not always return air quality or
+    # solar radiation, so these are only checked when they are present
     optional_numeric_columns = [
+        "shortwave_radiation",
+        "diffuse_radiation",
+        "direct_normal_irradiance",
+        "global_tilted_irradiance",
         "pm2_5",
         "pm10",
         "co",
@@ -292,7 +395,8 @@ def validate_data(final_df):
 
     datetime_check = (
         final_df["observed_at"].notna() &
-        final_df["localtime"].notna()
+        final_df["localtime"].notna() &
+        final_df["observed_at_utc"].notna()
     )
 
     # ==================================
@@ -315,23 +419,29 @@ def validate_data(final_df):
     # 7. Combine All Checks
     # ==================================
 
-    valid_mask = (
-        missing_check &
-        city_check &
-        numeric_check &
-        humidity_check &
-        rain_check &
-        snow_check &
-        cloud_check &
-        latitude_check &
-        longitude_check &
-        wind_direction_check &
-        visibility_check &
-        non_negative_check &
-        pressure_check &
-        datetime_check &
-        binary_check
-    )
+    checks = pd.DataFrame(
+        {
+            "missing_values": missing_check,
+            "empty_city": city_check,
+            "not_in_saudi_arabia": country_check,
+            "location_mismatch": distance_check,
+            "non_numeric": numeric_check,
+            "humidity_out_of_range": humidity_check,
+            "rain_chance_out_of_range": rain_check,
+            "snow_chance_out_of_range": snow_check,
+            "cloud_cover_out_of_range": cloud_check,
+            "latitude_out_of_range": latitude_check,
+            "longitude_out_of_range": longitude_check,
+            "wind_direction_out_of_range": wind_direction_check,
+            "negative_visibility": visibility_check,
+            "negative_values": non_negative_check,
+            "invalid_pressure": pressure_check,
+            "invalid_datetime": datetime_check,
+            "invalid_binary_flag": binary_check,
+        }
+    ).fillna(False)
+
+    valid_mask = checks.all(axis=1)
 
     # ==================================
     # 8. Separate Valid and Rejected Rows
@@ -340,6 +450,13 @@ def validate_data(final_df):
     valid_rows = final_df[valid_mask].copy()
 
     rejected_rows = final_df[~valid_mask].copy()
+
+    # Record why each row was rejected, e.g. "humidity_out_of_range, missing_values"
+    rejected_checks = checks[~valid_mask]
+    rejected_rows["rejection_reason"] = [
+        ", ".join(rejected_checks.columns[~row])
+        for row in rejected_checks.to_numpy(dtype=bool)
+    ]
 
     # ==================================
     # 9. Validation Summary
@@ -410,6 +527,8 @@ def transform_data():
 
     final_df = clean_data(final_df)
 
+    final_df = convert_units(final_df)
+
     valid_rows, rejected_rows = validate_data(final_df)
 
     return valid_rows, rejected_rows
@@ -440,4 +559,4 @@ if __name__ == "__main__":
 
     # # 5. Print test results
     # print("Test valid rows:", len(valid_rows))
-    # print("Test rejected rows:", len(rejected_rows))
+    # print("Test rejected rows:", len(rejected_rows))
