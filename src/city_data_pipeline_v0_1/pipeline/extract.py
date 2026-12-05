@@ -22,18 +22,20 @@ print("API key loaded:", bool(WEATHER_API_KEY))
 
 
 base_url = "https://api.weatherapi.com/v1/current.json"
+
 cities = [
-    "Riyadh",
-    "Jeddah",
-    "Dammam",
-    "Makkah",
-    "Madinah",
-    "Abha",
-    "Tabuk",
-    "Hail",
-    "Jazan",
-    "Buraidah",
+    "Riyadh, Saudi Arabia",
+    "Jeddah, Saudi Arabia",
+    "Dammam, Saudi Arabia",
+    "Makkah, Saudi Arabia",
+    "Madinah, Saudi Arabia",
+    "Abha, Saudi Arabia",
+    "Tabuk, Saudi Arabia",
+    "Hail, Ha'il, Saudi Arabia",
+    "Jazan, Saudi Arabia",
+    "Buraidah, Saudi Arabia",
 ]
+
 
 @retry(
     retry=retry_if_exception_type(
@@ -52,10 +54,38 @@ cities = [
 )
 
 def get_weather(city):
-    params = {"key": WEATHER_API_KEY, "q": city, "aqi": "yes"}
-    response = requests.get(base_url, params=params, timeout=15)
-    # raise_for_status(): Raises an HTTPError for unsuccessful HTTP responses.
+    params = {
+        "key": WEATHER_API_KEY,
+        "q": city,
+        "aqi": "yes"
+    }
+
+    response = requests.get(
+        base_url,
+        params=params,
+        timeout=15
+    )
+
     response.raise_for_status()
+
+    data = response.json()
+    returned_city = data.get("location", {}).get("name", "").lower().replace("'", "")
+
+    expected_city = city.split(",")[0].strip().lower()
+
+    if expected_city not in returned_city:
+        raise ValueError(
+            f"Wrong city returned! Expected: {expected_city}, "
+            f"Got: {returned_city}"
+    )
+
+    returned_country = data.get("location", {}).get("country")
+
+    if returned_country != "Saudi Arabia":
+        raise ValueError(
+            f"Wrong country returned for {city}: {returned_country}"
+        )
+
     return response
 
 
@@ -75,7 +105,8 @@ def main():
            
             # Save raw response before processing
             timestamp = datetime.now().strftime("%H-%M-%S")
-            filename = f"{city.lower()}_{timestamp}.json"
+            city_slug = city.split(",")[0].lower().replace(" ", "_")
+            filename = f"{city_slug}_{timestamp}.json"
             file_path = date_folder / filename
             file_path.write_bytes( response.content)
             print(f"Saved: {file_path}")
